@@ -1,0 +1,55 @@
+--- a/common/gl_rsurf.c
++++ b/common/gl_rsurf.c
+@@ -676,19 +676,40 @@
+ 
+     uint16_t *index = &buffer->indices[buffer->numindices];
+     const int offset = surf->buffer_offset;
+-    /* TODO: strip order instead of fan? */
+-    for (int i = 1; i < surf->numedges - 1; i++) {
+-        *index++ = offset;
+-        *index++ = offset + i;
+-        *index++ = offset + i + 1;
+-    }
+-
+-    buffer->numverts += surf->numedges;
+-    buffer->numindices += (surf->numedges - 2) * 3;
+-
++    /* Convex BSP polygons can have extra vertices on several edges.
++     * Clip the smallest nondegenerate ear to preserve those splits. */
++    const int n = surf->numedges;
++    if (n >= 4 && n <= 64) {
++        const vec7_t *v = gl_bmodel_vertex_buffers[buffer->material->buffer_id].vertices + offset;
++        int ids[64];
++        for (int i = 0; i < n; i++) ids[i] = i;
++        for (int left = n; left >= 3; left--) {
++            int best = 1;
++            float area = 0;
++            for (int j = 0; j < left && left > 3; j++) {
++                vec3_t a, b, normal;
++                VectorSubtract(v[ids[(j+left-1)%left]], v[ids[j]], a);
++                VectorSubtract(v[ids[(j+1)%left]], v[ids[j]], b);
++                CrossProduct(a,b,normal);
++                float size = DotProduct(normal,normal);
++                if (size > 0.0001f && (!area || size < area)) area = size, best = j;
++            }
++            *index++ = offset + ids[(best+left-1)%left];
++            *index++ = offset + ids[best];
++            *index++ = offset + ids[(best+1)%left];
++            for (int j = best; j+1 < left; j++) ids[j] = ids[j+1];
++        }
++    } else {
++        for (int i = 1; i < n-1; i++) {
++            *index++ = offset;
++            *index++ = offset + i;
++            *index++ = offset + i + 1;
++        }
++    }
++    buffer->numverts += n;
++    buffer->numindices += (n-2)*3;
+     buffer->min_index = qmin((uint16_t)offset, buffer->min_index);
+-    buffer->max_index = qmax(*(index - 1), buffer->max_index);
+-
++    buffer->max_index = qmax((uint16_t)(offset+n-1), buffer->max_index);
+     c_brush_polys++;
+ }
+ 
