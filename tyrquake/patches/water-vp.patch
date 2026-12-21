@@ -1,0 +1,129 @@
+diff -ur a/common/gl_extensions.c b/common/gl_extensions.c
+--- a/common/gl_extensions.c	2026-12-21 11:04:04.970711661 +1100
++++ b/common/gl_extensions.c	2026-12-21 11:04:04.970711661 +1100
+@@ -348,7 +348,7 @@
+ struct vertex_programs vp;
+ 
+ /* Interpolate animation, handle base texture + fullbright and fog coord */
+-static const char *alias_lerp_vp_text =
++const char *alias_lerp_vp_text =
+     "!!ARBvp1.0\n"
+     "\n"
+     "ATTRIB pos0        = vertex.position;\n"       // 0
+@@ -394,7 +394,7 @@
+     "END\n";
+ 
+ /* No lerping case */
+-static const char *alias_nolerp_vp_text =
++const char *alias_nolerp_vp_text =
+     "!!ARBvp1.0\n"
+     "\n"
+     "ATTRIB pos0        = vertex.position;\n"       // 0
+diff -ur a/common/gl_rmain.c b/common/gl_rmain.c
+--- a/common/gl_rmain.c	2026-12-21 11:04:04.970711661 +1100
++++ b/common/gl_rmain.c	2026-12-21 11:04:04.978711420 +1100
+@@ -24,6 +24,7 @@
+ #include "draw.h"
+ #include "gl_model.h"
+ #include "glquake.h"
++#include <GL/krnl_vp.h>
+ #include "mathlib.h"
+ #include "model.h"
+ #include "quakedef.h"
+@@ -799,7 +800,63 @@
+     uint16_t *indices    = NULL;
+     float    *texcoords  = NULL;
+ 
+-    if (use_vp) {
++    // Optional client-side CPU stage. Keep model space for the fixed-function
++    // clipper and fog; the two texcoord outputs are pass-through in both programs.
++    const qboolean cpu_vp = !use_vp && COM_CheckParm("-krnlvp");
++    if (cpu_vp) {
++        extern const char *alias_lerp_vp_text, *alias_nolerp_vp_text;
++        static KrnlVP *programs[2];
++        KrnlVP **program = &programs[do_lerp ? 1 : 0];
++        if (!*program) {
++            const char *text = do_lerp ? alias_lerp_vp_text : alias_nolerp_vp_text;
++            *program = krnlVPCreate(text, strlen(text));
++            if (!*program)
++                Sys_Error("krnl vertex program rejected");
++            Sys_Printf("krnl CPU alias vertex program active (lerp=%d)\n", (int)do_lerp);
++        }
++        KrnlVPParams params = {0};
++        vec3_t shadevector;
++        float angle = (lerpdata.angles[1] + lerpdata.angles[0]) / 180 * M_PI;
++        shadevector[0] = cosf(-angle);
++        shadevector[1] = sinf(-angle);
++        shadevector[2] = 1;
++        VectorNormalize(shadevector);
++        for (int k = 0; k < 4; ++k) {
++            params.mvp[5*k] = 1;
++            params.local[0][k] = weight0;
++            params.local[1][k] = weight1;
++            params.local[2][k] = k == 3 ? 1 : shadevector[k];
++            params.local[3][k] = k == 3 ? alpha / 255.0f : light.shade[k] * 0.5f;
++        }
++        const float *poses = (float *)((byte *)aliashdr + aliashdr->posedata);
++        vertexbuf0 = alloca(numverts * 6 * sizeof(float));
++        colorbuf = alloca(numverts * 4);
++        for (int base = 0; base < numverts; base += 16) {
++            KrnlVPInput in[16] = {0};
++            KrnlVPOutput out[16];
++            int n = qmin(numverts - base, 16);
++            for (int j = 0; j < n; j++) {
++                for (int b = 0; b < 2; ++b) {
++                    int pose = (b || !do_lerp) ? lerpdata.pose1 : lerpdata.pose0;
++                    const float *v = poses + (pose * numverts + base + j) * 6;
++                    memcpy(in[j].attrib[b], v, 3 * sizeof(float));
++                    memcpy(in[j].attrib[b+2], v+3, 3 * sizeof(float));
++                    in[j].attrib[b][3] = in[j].attrib[b+2][3] = 1;
++                }
++            }
++            if (!krnlVPRun(*program, &params, in, out, n))
++                Sys_Error("krnl vertex execution failed");
++            for (int j = 0; j < n; ++j) {
++                memcpy(vertexbuf0 + (base+j)*6, out[j].position, 3*sizeof(float));
++                for (int k = 0; k < 4; ++k)
++                    colorbuf[(base+j)*4+k] = (uint8_t)(255*qmax(0.0f, qmin(out[j].color[k], 1.0f)) + 0.5f);
++            }
++        }
++        if (!gl_buffer_objects_enabled) {
++            indices = (uint16_t *)((byte *)aliashdr + GL_Aliashdr(aliashdr)->indices);
++            texcoords = (float *)((byte *)aliashdr + GL_Aliashdr(aliashdr)->texcoords);
++        }
++    } else if (use_vp) {
+         vertexbuf0 = (float *)NULL + lerpdata.pose0 * numverts * 6;
+         vertexbuf1 = (float *)NULL + lerpdata.pose1 * numverts * 6;
+         glEnable(GL_VERTEX_PROGRAM_ARB);
+@@ -840,7 +897,7 @@
+     }
+ 
+     /* Interpolate vertices if needed */
+-    if (do_lerp && !use_vp) {
++    if (do_lerp && !use_vp && !cpu_vp) {
+         /* Blend vertices */
+         float *outbuf = alloca(numverts * 6 * sizeof(float));
+         float *dstvert = outbuf;
+@@ -860,11 +917,11 @@
+     }
+ 
+     /* If no interpolation, render the destination state */
+-    if (!do_lerp)
++    if (!do_lerp && !cpu_vp)
+         vertexbuf0 = vertexbuf1;
+ 
+     /* Generate color buffer for lighting if vertex program not available */
+-    if (!use_vp) {
++    if (!use_vp && !cpu_vp) {
+ 	colorbuf = alloca(numverts * 4 * sizeof(uint8_t));
+ 	if (do_lerp) {
+ 	    /* Blend normals / lighting */
+@@ -960,7 +1017,7 @@
+ 	}
+ 
+         qglBindBuffer(GL_ARRAY_BUFFER, 0);
+-    } else if (gl_buffer_objects_enabled && !do_lerp) {
++    } else if (gl_buffer_objects_enabled && !do_lerp && !cpu_vp) {
+         /* Use static vertex/normals buffers on the GPU */
+         qglBindBuffer(GL_ARRAY_BUFFER, GL_Aliashdr(aliashdr)->buffers.vertex);
+         glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), vertexbuf0);

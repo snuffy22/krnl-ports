@@ -1,0 +1,151 @@
+diff -ur a/common/gl_rsurf.c b/common/gl_rsurf.c
+--- a/common/gl_rsurf.c	2026-12-21 11:06:36.706151152 +1100
++++ b/common/gl_rsurf.c	2026-12-21 11:07:56.683748392 +1100
+@@ -20,6 +20,8 @@
+ // gl_rsurf.c: surface-related refresh code
+ 
+ #include <assert.h>
++#include <GL/krnl_vp.h>
++#include <GL/krnl_fp.h>
+ #include <float.h>
+ #include <math.h>
+ 
+@@ -759,6 +761,106 @@
+  * May be blended, depending on r_wateralpha setting
+  * (vertex/fragment program version)
+  */
++qboolean
++R_KrnlWarpActive(void)
++{
++    return gl_mtexable && COM_CheckParm("-krnlfp") && Fog_GetDensity() <= 0;
++}
++
++/* Original warp VP in model space, then the regular GL transform and the
++ * original dependent-read FP. Keep indexed fans local to each batch. */
++static void
++TriBuf_DrawKrnlWarp(triangle_buffer_t *buffer, const texture_t *texture, float alpha)
++{
++    static KrnlVP *program;
++    static qboolean announced;
++    KrnlVPParams params = {0};
++    params.mvp[0] = params.mvp[5] = params.mvp[10] = params.mvp[15] = 1;
++    params.env[0][0] = realtime * r_warpspeed.value * (0.125f / M_PI);
++    params.env[0][1] = r_warpfactor.value * 0.00390625f;
++    params.env[0][2] = r_warpscale.value * 0.015625f;
++    params.env[0][3] = r_warpscale.value * 0.03125f;
++    params.env[1][0] = params.env[1][1] = params.env[1][2] = 1;
++    params.env[1][3] = alpha;
++    if (!program)
++        program = krnlVPCreate(warp_vp_text, strlen(warp_vp_text));
++    if (!program)
++        Sys_Error("krnl: warp VP rejected");
++
++    glColor4f(1, 1, 1, 1);
++    GL_SelectTMU(GL_TEXTURE0);
++    glEnable(GL_TEXTURE_2D);
++    GL_Bind(texture->gl_texturenum);
++    GL_EnableMultitexture();
++    GL_Bind(r_warp_lookup_table);
++    if (alpha < 1) {
++        glEnable(GL_BLEND);
++        glDepthMask(GL_FALSE);
++        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++    }
++    if (!krnlFPBind(warp_fp_text, strlen(warp_fp_text), params.env, 2))
++        Sys_Error("krnl: warp FP rejected");
++
++    const struct buffer_state state = {
++        .texcoords = {
++            [0] = { .active = true, .slot = 0 },
++            [1] = { .active = true, .slot = 1 },
++        },
++    };
++    enum { BATCH = 192 };
++    static KrnlVPInput inputs[BATCH];
++    static KrnlVPOutput outputs[BATCH];
++    static vec7_t verts[BATCH];
++    uint16_t indices[BATCH];
++    triangle_buffer_t batch = *buffer;
++    batch.material = NULL;
++    batch.final_verts = verts;
++    batch.indices = indices;
++    for (int start = 0; start < buffer->numindices; start += BATCH) {
++        int remap[256] = {0};
++        uint16_t source[BATCH];
++        batch.numindices = buffer->numindices - start;
++        if (batch.numindices > BATCH)
++            batch.numindices = BATCH;
++        batch.numverts = 0;
++        for (int i = 0; i < batch.numindices; ++i) {
++            uint16_t idx = buffer->indices[start + i];
++            int slot = remap[idx & 255] - 1;
++            if (slot < 0 || source[slot] != idx) {
++                slot = batch.numverts++;
++                source[slot] = idx;
++                remap[idx & 255] = slot + 1;
++                const float *v = buffer->final_verts[idx];
++                float (*a)[4] = inputs[slot].attrib;
++                VectorCopy(v, a[0]);
++                a[8][0] = v[3]; a[8][1] = v[4];
++                a[9][0] = v[5]; a[9][1] = v[6];
++                a[0][3] = a[8][3] = a[9][3] = 1;
++            }
++            indices[i] = slot;
++        }
++        if (!krnlVPRun(program, &params, inputs, outputs, batch.numverts))
++            Sys_Error("krnl: warp VP failed");
++        for (int i = 0; i < batch.numverts; ++i) {
++            VectorCopy(outputs[i].position, verts[i]);
++            verts[i][3] = outputs[i].texcoord[0][0];
++            verts[i][4] = outputs[i].texcoord[0][1];
++            verts[i][5] = outputs[i].texcoord[1][0];
++            verts[i][6] = outputs[i].texcoord[1][1];
++        }
++        TriBuf_DrawElements(&batch, &state);
++    }
++    if (!krnlFPBind(NULL, 0, NULL, 0)) Sys_Error("krnl: warp FP unbind failed");
++    if (alpha < 1) {
++        glDisable(GL_BLEND);
++        glDepthMask(GL_TRUE);
++    }
++    if (!announced) {
++        Con_Printf("krnl CPU warp VP + dependent-read warp FP submitted\n");
++        announced = true;
++    }
++}
++
+ static void
+ TriBuf_DrawTurbVP(triangle_buffer_t *buffer, const texture_t *texture, float alpha)
+ {
+@@ -1644,6 +1746,8 @@
+     TriBuf_Finalise(buffer);
+     if (gl_vertex_program_enabled && gl_fragment_program_enabled)
+         TriBuf_DrawTurbVP(buffer, texture, alpha);
++    else if (R_KrnlWarpActive())
++        TriBuf_DrawKrnlWarp(buffer, texture, alpha);
+     else
+         TriBuf_DrawTurb(buffer, texture, alpha);
+ }
+diff -ur a/common/gl_warp.c b/common/gl_warp.c
+--- a/common/gl_warp.c	2026-12-21 11:06:36.706151152 +1100
++++ b/common/gl_warp.c	2026-12-21 11:07:22.772767102 +1100
+@@ -60,7 +60,7 @@
+     float x, y, step, *vertices, *vertex;
+     uint16_t *indices, *index;
+ 
+-    if (gl_vertex_program_enabled && gl_fragment_program_enabled)
++    if ((gl_vertex_program_enabled && gl_fragment_program_enabled) || R_KrnlWarpActive())
+         return;
+ 
+     if (cl.paused || r_drawflat.value || r_lightmap.value)
+diff -ur a/include/glquake.h b/include/glquake.h
+--- a/include/glquake.h	2026-12-21 11:06:36.710151032 +1100
++++ b/include/glquake.h	2026-12-21 11:07:22.772767102 +1100
+@@ -408,6 +408,7 @@
+ extern cvar_t r_warpfactor;
+ extern cvar_t r_warpscale;
+ extern cvar_t r_waterquality;
++qboolean R_KrnlWarpActive(void);
+ void R_UpdateWarpTextures();
+ void GL_CreateWarpTableTexture();
+ 

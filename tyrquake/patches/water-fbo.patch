@@ -1,0 +1,89 @@
+--- a/common/gl_rsurf.c
++++ b/common/gl_rsurf.c
+@@ -2349,9 +2349,9 @@
+ 	GL_Bind(block->texture);
+ 	glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+ 	glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+-	glTexImage2D(GL_TEXTURE_2D, 0, gl_lightmap_format, BLOCK_WIDTH,
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, BLOCK_WIDTH,
+ 		     BLOCK_HEIGHT, 0, gl_lightmap_format, GL_UNSIGNED_BYTE,
+ 		     block->data);
+     }
+ }
+ 
+--- a/common/gl_textures.c
++++ b/common/gl_textures.c
+@@ -208,6 +208,7 @@
+ static GLint
+ GL_GetTextureFormat(const gltexture_t *texture)
+ {
++    if (texture->type == TEXTURE_TYPE_WARP_TARGET) return GL_RGBA;
+     if (texture->type == TEXTURE_TYPE_LIGHTMAP) {
+         return gl_lightmap_format;
+     } else if (texture->type == TEXTURE_TYPE_DATA) {
+@@ -226,7 +227,7 @@
+                     break;
+             }
+         }
+-        return gl_alpha_format;
++        return GL_RGBA8;
+     } else if (gl_texture_compression_enabled) {
+         switch (texture->type) {
+             case TEXTURE_TYPE_WORLD:
+@@ -240,7 +241,7 @@
+         }
+     }
+ 
+-    return gl_solid_format;
++    return GL_RGBA8;
+ }
+ 
+ static int
+@@ -534,6 +535,7 @@
+         picmip = qmax(0, (int)gl_playermip.value);
+     } else if (properties->picmip) {
+         picmip = qmax(0, (int)gl_picmip.value);
++        if (texture->type == TEXTURE_TYPE_WORLD || texture->type == TEXTURE_TYPE_WORLD_FULLBRIGHT || texture->type == TEXTURE_TYPE_FENCE || texture->type == TEXTURE_TYPE_FENCE_FULLBRIGHT) picmip = 0;
+     } else {
+         picmip = 0;
+     }
+@@ -619,7 +622,7 @@
+ static int
+ GL_GetWarpImageSize(qpic8_t *pic)
+ {
+-    int size = qmin(pic->width * 4, WARP_RENDER_TEXTURE_SIZE);
++    int size = qmin(pic->width * 4, 64);
+ 
+     if (!gl_npotable || !gl_npot.value) {
+         int original_size = size;
+--- a/common/gl_warp.c
++++ b/common/gl_warp.c
+@@ -138,16 +138,22 @@
+             glViewport(glx, gly + glheight - gl_warpimagesize, gl_warpimagesize, gl_warpimagesize);
+         }
+ 
+-        // Render warp
++        // Render directly into the water texture to avoid the inverted framebuffer copy.
++        static GLuint warp_fbo;
++        if (!warp_fbo) glGenFramebuffers(1, &warp_fbo);
++        GL_Bind(texture->gl_warpimage);
++        GLint target = 0;
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &target);
++        glBindFramebuffer(GL_FRAMEBUFFER, warp_fbo);
++        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
++        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
++            Sys_Error("Water framebuffer incomplete");
++        glViewport(0, 0, gl_warpimagesize, gl_warpimagesize);
+         GL_Bind(texture->gl_texturenum);
+         glDrawElements(GL_TRIANGLES, numindices, GL_UNSIGNED_SHORT, indices);
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+         GL_Bind(texture->gl_warpimage);
+ 
+-        // Enable legacy generate mipmap parameter if available
+-        qglTexParameterGenerateMipmap(GL_TRUE);
+-
+-        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, glx, gly + glheight - gl_warpimagesize, gl_warpimagesize, gl_warpimagesize);
+-
+         // Regenerate mipmaps if extension is available
+         qglGenerateMipmap(GL_TEXTURE_2D);
+ 
